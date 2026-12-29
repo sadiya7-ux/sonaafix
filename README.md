@@ -30,6 +30,7 @@ Open the local URL shown by Vite. Microphone recording requires browser permissi
 HomeBot requires a genuine backend AI provider. Configure either:
 
 - `SONAFIX_AI_API_KEY`, `SONAFIX_AI_API_URL`, `SONAFIX_AI_MODEL` for an OpenAI-compatible provider, or
+- a Google AI API key with the Gemini-compatible URL `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` and model `gemini-3.5-flash-lite` for Gemini chat, audio, and image analysis, or
 - `SONAFIX_AI_PROVIDER=ollama`, `SONAFIX_OLLAMA_URL`, and `SONAFIX_AI_MODEL` for a local Ollama model.
 
 API keys remain in backend environment variables and are never served to the frontend. If no provider is available, HomeBot displays an unavailable/configuration status instead of pretending to generate AI answers.
