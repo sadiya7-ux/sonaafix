@@ -65,7 +65,7 @@ db.exec(`
     user_id INTEGER,
     appliance TEXT NOT NULL,
     title TEXT NOT NULL,
-    confidence INTEGER NOT NULL,
+    confidence REAL,
     status TEXT NOT NULL,
     details TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -142,6 +142,41 @@ db.exec(`
   );
 `)
 
+const reportConfidenceColumn = db
+  .prepare('PRAGMA table_info(diagnosis_reports)')
+  .all()
+  .find((column) => column.name === 'confidence')
+
+if (reportConfidenceColumn?.notnull) {
+  db.pragma('foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS diagnosis_reports_nullable;
+        CREATE TABLE diagnosis_reports_nullable (
+          id TEXT PRIMARY KEY,
+          user_id INTEGER,
+          appliance TEXT NOT NULL,
+          title TEXT NOT NULL,
+          confidence REAL,
+          status TEXT NOT NULL,
+          details TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        INSERT INTO diagnosis_reports_nullable
+          (id, user_id, appliance, title, confidence, status, details, created_at)
+        SELECT id, user_id, appliance, title, NULLIF(confidence, 0), status, details, created_at
+        FROM diagnosis_reports;
+        DROP TABLE diagnosis_reports;
+        ALTER TABLE diagnosis_reports_nullable RENAME TO diagnosis_reports;
+      `)
+    })()
+  } finally {
+    db.pragma('foreign_keys = ON')
+  }
+}
+
 const auth = (req, res, next) => {
   const token = req.headers.authorization?.replace('Bearer ', '')
   if (!token) return res.status(401).json({ error: 'Authentication required' })
@@ -186,6 +221,72 @@ const getAiProviderConfig = () => {
   }
 
   return { provider: null, configured: false, isGemini: false }
+}
+
+const cleanDiagnosisText = (value) =>
+  String(value)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s*/gm, '')
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, '')
+    .replace(/[*_`~]/g, '')
+    .trim()
+
+const parseDiagnosisResponse = (rawResponse) => {
+  const json = String(rawResponse)
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+  const parsed = JSON.parse(json)
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    typeof parsed.enoughEvidence !== 'boolean' ||
+    !Array.isArray(parsed.causes) ||
+    !Array.isArray(parsed.safeChecks)
+  ) {
+    throw new Error('AI response did not match the required diagnosis format.')
+  }
+
+  if (typeof parsed.summary !== 'string') {
+    throw new Error('AI response did not include a diagnosis summary.')
+  }
+  const summary = cleanDiagnosisText(parsed.summary)
+  if (!summary) throw new Error('AI response did not include a diagnosis summary.')
+
+  const causes = parsed.causes.map((cause) => {
+    const name = typeof cause?.name === 'string' ? cleanDiagnosisText(cause.name) : ''
+    const check = typeof cause?.check === 'string' ? cleanDiagnosisText(cause.check) : ''
+    if (
+      !name ||
+      !check ||
+      typeof cause?.confidence !== 'number' ||
+      !Number.isFinite(cause.confidence) ||
+      cause.confidence < 0 ||
+      cause.confidence > 100
+    ) {
+      throw new Error('AI response included an invalid possible cause.')
+    }
+    return { name, confidence: cause.confidence, check }
+  })
+
+  if (parsed.enoughEvidence && causes.length === 0) {
+    throw new Error('AI response marked the assessment conclusive without a possible cause.')
+  }
+
+  const safeChecks = parsed.safeChecks.map((check) => {
+    const text = typeof check === 'string' ? cleanDiagnosisText(check) : ''
+    if (!text) throw new Error('AI response included an invalid safe check.')
+    return text
+  })
+
+  return {
+    summary,
+    causes: causes.sort((a, b) => b.confidence - a.confidence),
+    safeChecks,
+    enoughEvidence: parsed.enoughEvidence,
+  }
 }
 
 app.use(
@@ -284,7 +385,14 @@ app.post('/api/reports', auth, (req, res) => {
     return res.status(403).json({ error: 'You do not have permission to modify this report.' })
   }
 
-  const normalized = { ...report, id: reportId }
+  const confidence =
+    typeof report.confidence === 'number' &&
+    Number.isFinite(report.confidence) &&
+    report.confidence >= 0 &&
+    report.confidence <= 100
+      ? report.confidence
+      : null
+  const normalized = { ...report, id: reportId, confidence }
   db.prepare(
     `INSERT INTO diagnosis_reports (id, user_id, appliance, title, confidence, status, details)
      VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -299,7 +407,7 @@ app.post('/api/reports', auth, (req, res) => {
     req.user.id,
     normalized.appliance,
     normalized.title,
-    typeof normalized.confidence === 'number' ? normalized.confidence : 0,
+    confidence,
     normalized.status,
     JSON.stringify(normalized)
   )
@@ -527,12 +635,13 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
         .all(req.user.id, ...imageFileIds)
     : []
 
-  let audioObservations = audio.length
-    ? `Uploaded audio (${audio[0].mime_type}, ${audio[0].size_bytes} bytes). Prototype does not bundle a YAMNet/TFLite acoustic classifier.`
-    : 'No audio recording supplied.'
+  const retryMessage =
+    'Inconclusive. Please record again closer to the appliance, with the microphone unobstructed while the appliance is running.'
+  let audioObservations = audio.length ? retryMessage : 'No audio recording supplied.'
   let imageObservations = images.length ? 'Image upload stored.' : 'No image supplied.'
-  let status = 'Preliminary Inspection'
-  let aiFindings = null
+  let status = 'Inconclusive'
+  let diagnosisAnalysis = null
+  let rawAiFindings = null
   let aiError = null
 
   const aiCfg = getAiProviderConfig()
@@ -547,7 +656,10 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
         `Appliance: ${appliance} (brand: ${brand || 'unknown'}, model: ${model || 'unknown'}, age: ${age || 'unknown'}).`,
         `Reported symptoms: ${description || 'none provided'}.`,
         `Audio attached: ${audio.length} file(s). Images attached: ${images.length} file(s).`,
-        `Instructions: Describe what you observe in the image and/or audio clearly, list 2-3 likely non-guaranteed causes, and suggest safe external checks before calling a technician. Never tell the user to open electrical panels. Keep response concise (under 140 words).`,
+        'Return only a JSON object with this shape: {"summary": string, "causes": [{"name": string, "confidence": number, "check": string}], "safeChecks": [string], "enoughEvidence": boolean}.',
+        'Give each possible cause its own numeric confidence from 0 to 100. Use low confidence when audio is noisy, short, or ambiguous.',
+        'When audio is attached, distinguish a recognizable appliance operating sound from proof of a malfunction. Do not require an unmistakable fault sound: if a sound attributable to the selected appliance is audible, enoughEvidence may be true for cautious preliminary causes even when the fault is uncertain. Set enoughEvidence to false only when the audio is unusable, mostly silence or background noise, or no appliance-generated sound can be distinguished. The selected appliance is context, not proof; do not infer a sound from it. If no cause is supportable, do not invent one.',
+        'Suggest only safe external checks. Never tell the user to open electrical panels or attempt internal repairs. Keep the summary concise and do not include Markdown.',
       ].join(' ')
 
       if (aiCfg.isGemini) {
@@ -565,9 +677,10 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
 
         for (const file of audio.slice(0, 1)) {
           const data = fs.readFileSync(path.join(uploadsDir, path.basename(file.file_name)))
+          const mimeType = file.mime_type.split(';')[0].trim().toLowerCase()
           parts.push({
             inlineData: {
-              mimeType: file.mime_type.split(';')[0].trim(),
+              mimeType,
               data: data.toString('base64'),
             },
           })
@@ -592,7 +705,7 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
               ],
             },
             contents: [{ role: 'user', parts }],
-            generationConfig: { temperature: 0.2 },
+            generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
           }),
           signal: controller.signal,
         })
@@ -601,7 +714,7 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
         if (!response.ok) {
           throw new Error(data?.error?.message || `Gemini HTTP ${response.status}`)
         }
-        aiFindings =
+        rawAiFindings =
           data?.candidates?.[0]?.content?.parts
             ?.map((p) => p.text)
             .filter(Boolean)
@@ -625,12 +738,13 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
               { role: 'user', content: prompt, images: base64Images },
             ],
             stream: false,
+            format: 'json',
           }),
           signal: controller.signal,
         })
         const data = await response.json().catch(() => ({}))
         if (!response.ok) throw new Error(data?.error || `Ollama HTTP ${response.status}`)
-        aiFindings = data.message?.content?.trim() || null
+        rawAiFindings = data.message?.content?.trim() || null
       } else if (images.length > 0) {
         const imageData = images.slice(0, 2).map((file) => {
           const data = fs.readFileSync(path.join(uploadsDir, path.basename(file.file_name)))
@@ -655,6 +769,7 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
               { role: 'user', content },
             ],
             temperature: 0.2,
+            response_format: { type: 'json_object' },
           }),
           signal: controller.signal,
         })
@@ -662,8 +777,11 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
         if (!response.ok) {
           throw new Error(data?.error?.message || `AI HTTP ${response.status}`)
         }
-        aiFindings = data.choices?.[0]?.message?.content?.trim() || null
+        rawAiFindings = data.choices?.[0]?.message?.content?.trim() || null
       }
+
+      if (!rawAiFindings) throw new Error('AI provider returned an empty diagnosis response.')
+      diagnosisAnalysis = parseDiagnosisResponse(rawAiFindings)
     } catch (err) {
       aiError = err instanceof Error ? err.message : 'AI analysis failed'
       console.error('[SonaFix Diagnosis AI Error]', aiError)
@@ -672,24 +790,18 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
     }
   }
 
-  if (aiFindings) {
-    status = 'Preliminary AI Observations Ready'
-    if (audio.length > 0) {
-      audioObservations = `${aiFindings}\n\n(Note: Preliminary AI observation using ${aiCfg.model} — prototype does not bundle a trained YAMNet/TFLite acoustic model.)`
-    }
-    if (images.length > 0) {
-      imageObservations = aiFindings
-    }
-  } else if (aiError) {
-    if (images.length > 0) {
-      imageObservations = `Image stored, but AI provider returned an error: ${aiError}`
-    }
-    if (audio.length > 0) {
-      audioObservations = `Audio stored (${audio[0].mime_type}, ${audio[0].size_bytes} bytes). AI analysis error: ${aiError}`
-    }
-  } else if (audio.length > 0) {
-    status = 'Audio Stored (Inconclusive Prototype)'
-  }
+  const enoughEvidence = diagnosisAnalysis?.enoughEvidence === true
+  const causes = enoughEvidence ? diagnosisAnalysis.causes : []
+  const safeChecks = enoughEvidence ? diagnosisAnalysis.safeChecks : []
+  const summary = enoughEvidence ? diagnosisAnalysis.summary : retryMessage
+  const confidence = enoughEvidence ? causes[0]?.confidence ?? null : null
+  status = enoughEvidence ? 'Preliminary AI Observations Ready' : 'Inconclusive'
+  audioObservations = audio.length ? summary : 'No audio recording supplied.'
+  imageObservations = images.length
+    ? enoughEvidence
+      ? summary
+      : retryMessage
+    : 'No image supplied.'
 
   const details = {
     id: reportId,
@@ -701,19 +813,23 @@ app.post('/api/diagnosis/analyse', auth, aiRateLimit, async (req, res) => {
     started,
     intermittent,
     title: status,
-    confidence: 0,
+    confidence,
     status: 'attention',
     date: new Date().toISOString(),
     audioUrl: audio[0] ? `/uploads/${audio[0].file_name}` : undefined,
     imageUrls: images.map((img) => `/uploads/${img.file_name}`),
+    summary,
+    causes,
+    safeChecks,
+    enoughEvidence,
     audioObservations,
     imageObservations,
-    aiFindings,
+    aiFindings: enoughEvidence ? summary : null,
   }
 
   db.prepare(
     'INSERT INTO diagnosis_reports (id, user_id, appliance, title, confidence, status, details) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(reportId, req.user.id, appliance, status, 0, 'attention', JSON.stringify(details))
+  ).run(reportId, req.user.id, appliance, status, confidence, 'attention', JSON.stringify(details))
 
   for (const fileId of [...audioFileIds, ...imageFileIds]) {
     db.prepare('UPDATE diagnosis_files SET report_id = ? WHERE id = ? AND user_id = ?').run(

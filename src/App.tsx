@@ -48,6 +48,12 @@ type UploadedFileMeta = {
   size: number
 }
 
+type DiagnosisCause = {
+  name: string
+  confidence: number
+  check: string
+}
+
 type Diagnosis = {
   id: string
   appliance: string
@@ -55,6 +61,10 @@ type Diagnosis = {
   confidence: number | null
   status: 'attention' | 'normal'
   date: string
+  summary?: string
+  causes?: DiagnosisCause[]
+  safeChecks?: string[]
+  enoughEvidence?: boolean
   audioObservations?: string
   imageObservations?: string
   aiFindings?: string | null
@@ -92,6 +102,9 @@ const languageNames: [LanguageCode, string][] = [
 const langLocale: Record<LanguageCode, string> = {
   en: 'en-IN', kn: 'kn-IN', hi: 'hi-IN', ta: 'ta-IN', te: 'te-IN', ml: 'ml-IN', bn: 'bn-IN', mr: 'mr-IN',
 }
+
+const inconclusiveDiagnosisMessage =
+  'Please record again closer to the appliance, with the microphone unobstructed while the appliance is running.'
 
 function getQuestionsForAppliance(applianceName: string): string[][] {
   const lower = applianceName.toLowerCase()
@@ -347,9 +360,16 @@ function App() {
           id: row.id,
           appliance: row.appliance,
           title: row.title,
-          confidence: row.confidence ?? null,
+          confidence:
+            row.details?.enoughEvidence === true && typeof row.details.confidence === 'number'
+              ? row.details.confidence
+              : null,
           status: row.status === 'normal' ? 'normal' : 'attention',
           date: row.details?.date || row.created_at || new Date().toLocaleString(),
+          summary: row.details?.summary,
+          causes: row.details?.causes,
+          safeChecks: row.details?.safeChecks,
+          enoughEvidence: row.details?.enoughEvidence === true,
           audioObservations: row.details?.audioObservations,
           imageObservations: row.details?.imageObservations,
           aiFindings: row.details?.aiFindings ?? null,
@@ -498,7 +518,14 @@ function App() {
         id: details.id,
         appliance: selected.name,
         title: details.title,
-        confidence: null,
+        confidence:
+          details.enoughEvidence === true &&
+          typeof details.confidence === 'number' &&
+          Number.isFinite(details.confidence) &&
+          details.confidence >= 0 &&
+          details.confidence <= 100
+            ? details.confidence
+            : null,
         status: 'attention',
         date: new Date(details.date || Date.now()).toLocaleString([], {
           month: 'short',
@@ -506,6 +533,10 @@ function App() {
           hour: '2-digit',
           minute: '2-digit',
         }),
+        summary: details.summary,
+        causes: details.causes,
+        safeChecks: details.safeChecks,
+        enoughEvidence: details.enoughEvidence === true,
         audioObservations: details.audioObservations,
         imageObservations: details.imageObservations,
         aiFindings: details.aiFindings || null,
@@ -602,7 +633,11 @@ function App() {
     return [
       `${diagnosis.appliance}.`,
       `${diagnosis.title}.`,
-      diagnosis.audioObservations || '',
+      diagnosis.summary || diagnosis.audioObservations || '',
+      ...(diagnosis.causes || []).map(
+        (cause) => `${cause.name}, ${cause.confidence}% AI confidence. ${cause.check}`
+      ),
+      ...(diagnosis.safeChecks || []),
       diagnosis.imageObservations || '',
       t('safeObservationText', 'Check only visible external placement and obstructions. Do not open electrical parts.'),
     ]
@@ -796,14 +831,23 @@ function App() {
     if (!diagnosis) return ''
     const qaSource = diagnosis.questionnaire || questionAnswers
     const answers = Object.entries(qaSource)
-      .map(([key, value]) => `- ${key}: ${value}`)
+      .map(([key, value]) => `${key}: ${value}`)
+      .join('\n')
+    const causes = (diagnosis.causes || [])
+      .map((cause, index) => `${index + 1}. ${cause.name} (${cause.confidence}%). ${cause.check}`)
+      .join('\n')
+    const safeChecks = (diagnosis.safeChecks || [])
+      .map((check, index) => `${index + 1}. ${check}`)
       .join('\n')
     return [
       `SonaFix Technician Summary`,
       `Appliance: ${diagnosis.appliance}`,
       `Status: ${diagnosis.title}`,
       `Date: ${diagnosis.date}`,
-      `Audio Assessment: ${diagnosis.audioObservations || 'Audio stored and marked inconclusive (no YAMNet/TFLite model loaded).'}`,
+      `AI confidence: ${diagnosis.confidence === null ? 'Inconclusive' : `${diagnosis.confidence}% (AI estimate, not a verified diagnosis)`}`,
+      `Summary: ${diagnosis.summary || diagnosis.audioObservations || 'Inconclusive. Please record again closer to the appliance.'}`,
+      `Possible causes:\n${causes || 'No cause could be identified. Please record again closer to the appliance.'}`,
+      `Safe checks:\n${safeChecks || 'Check only visible external placement and obstructions. Do not open electrical parts.'}`,
       `Visual Assessment: ${diagnosis.imageObservations || 'No image submitted.'}`,
       `Questionnaire Answers:\n${answers || 'No troubleshooting answers recorded.'}`,
       `Safety: Stop use immediately if smoke, burning smell, sparking, or water near electrical components is present.`,
@@ -865,23 +909,38 @@ function App() {
       `Date: ${diagnosis.date}`,
       `Appliance: ${diagnosis.appliance}`,
       `Status: ${diagnosis.title}`,
-      `Confidence: Not reported (prototype does not include trained YAMNet/TFLite audio classifier)`,
+      `AI confidence: ${diagnosis.confidence === null ? 'Inconclusive' : `${diagnosis.confidence}% (AI estimate, not a verified diagnosis)`}`,
+      diagnosis.summary || diagnosis.audioObservations || 'Please record again closer to the appliance.',
     ])
-    addSection('B. Observed Sound & Visual Analysis', [
+    if (diagnosis.causes?.length) {
+      addSection(
+        'B. Possible Causes',
+        diagnosis.causes.map(
+          (cause, index) => `${index + 1}. ${cause.name} (${cause.confidence}%). ${cause.check}`
+        )
+      )
+    }
+    addSection('C. Observed Sound & Visual Analysis', [
       diagnosis.audioObservations || 'No audio recording supplied.',
       diagnosis.imageObservations || 'No image supplied.',
     ])
     addSection(
-      'C. Troubleshooting Answers',
+      'D. Safe Checks',
+      diagnosis.safeChecks?.length
+        ? diagnosis.safeChecks
+        : ['Check only visible external placement and obstructions. Do not open electrical parts.']
+    )
+    addSection(
+      'E. Troubleshooting Answers',
       qaLines.length ? qaLines : ['No questionnaire answers recorded.']
     )
-    addSection('D. Safe Preliminary Observations', [
+    addSection('F. Safe Preliminary Observations', [
       'Observe whether the appliance is level and whether noise changes with operating phase.',
       'Check only visible external obstructions and normal door/panel closure.',
       'Do not open electrical parts or attempt internal repairs.',
     ])
-    addSection('E. Technician-Ready Summary', reportSummary().split('\n'))
-    addSection('F. Prototype Limitations', [
+    addSection('G. Technician-Ready Summary', reportSummary().split('\n'))
+    addSection('H. Prototype Limitations', [
       'SonaFix is a prototype workflow based on the BMS Institute of Technology and Management societal project report. It does not guarantee real-world fault diagnoses.',
     ])
     pdf.save(`SonaFix-${diagnosis.id.slice(0, 8)}.pdf`)
@@ -1133,6 +1192,20 @@ function App() {
               : 'AI provider not configured'
 
   const currentQuestions = getQuestionsForAppliance(selected.name)
+  const sortedDiagnosisCauses = (diagnosis?.causes || [])
+    .slice()
+    .sort((a, b) => b.confidence - a.confidence)
+  const topCauseConfidence = sortedDiagnosisCauses[0]?.confidence
+  const aiConfidence =
+    diagnosis?.enoughEvidence === true &&
+    typeof topCauseConfidence === 'number' &&
+    Number.isFinite(topCauseConfidence) &&
+    topCauseConfidence >= 0 &&
+    topCauseConfidence <= 100
+      ? topCauseConfidence
+      : null
+  const confidenceLevel =
+    aiConfidence === null ? null : aiConfidence >= 70 ? 'High' : aiConfidence >= 40 ? 'Medium' : 'Low'
 
   return (
     <div className="app-shell">
@@ -1469,15 +1542,29 @@ function App() {
                     <div className="diagnosis-status"><AlertTriangle size={24} /></div>
                     <div>
                       <p className="diagnosis-label">{diagnosis?.appliance || selected.name}</p>
-                      <h2>{diagnosis?.title || 'Unable to Determine'}</h2>
+                      <h2>{aiConfidence === null ? 'Inconclusive' : diagnosis?.title || 'Preliminary AI Observations Ready'}</h2>
                       <p>
-                        {diagnosis?.audioObservations ||
-                          'Prototype limitation: no trained YAMNet/TFLite audio model is connected, so audio is stored and marked inconclusive.'}
+                        {aiConfidence === null
+                          ? inconclusiveDiagnosisMessage
+                          : diagnosis?.summary || diagnosis?.audioObservations}
                       </p>
                     </div>
-                    <div className="confidence-ring demo-confidence">
-                      <strong>—</strong>
-                      <span>Inconclusive</span>
+                    <div className={`confidence-summary ${confidenceLevel?.toLowerCase() || 'inconclusive'}`}>
+                      <div
+                        className="confidence-ring"
+                        style={{ '--confidence': `${aiConfidence ?? 0}%` } as CSSProperties}
+                        role="img"
+                        aria-label={
+                          aiConfidence === null
+                            ? 'AI confidence inconclusive'
+                            : `AI confidence ${aiConfidence} percent`
+                        }
+                      >
+                        <strong>{aiConfidence === null ? '—' : `${aiConfidence}%`}</strong>
+                        <span>{aiConfidence === null ? 'Inconclusive' : 'AI confidence'}</span>
+                      </div>
+                      {confidenceLevel && <span className="confidence-level">{confidenceLevel}</span>}
+                      <p className="confidence-disclaimer">AI estimate, not a verified diagnosis.</p>
                     </div>
                   </div>
 
@@ -1499,6 +1586,11 @@ function App() {
                             'Check only visible external placement, filters, and obstructions. Do not open electrical compartments.'
                           )}
                         </p>
+                        {diagnosis?.safeChecks?.length ? (
+                          <ul className="safe-check-list">
+                            {diagnosis.safeChecks.map((check, index) => <li key={`${index}-${check}`}>{check}</li>)}
+                          </ul>
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -1506,11 +1598,18 @@ function App() {
                   <div className="detail-grid">
                     <div className="detail-card">
                       <h3>{t('possibleCauses', 'Common Checks')}</h3>
-                      <ol>
-                        <li><strong>Load or mounting balance</strong><span>Verify floor leveling and external fasteners.</span></li>
-                        <li><strong>Blockage or airflow obstruction</strong><span>Inspect visible filters, vents, or drain traps.</span></li>
-                        <li><strong>Wear on moving parts</strong><span>Requires qualified technician inspection if persistent.</span></li>
-                      </ol>
+                      {aiConfidence !== null && sortedDiagnosisCauses.length ? (
+                        <ol>
+                          {sortedDiagnosisCauses.map((cause) => (
+                            <li key={cause.name}>
+                              <strong>{cause.name} · {cause.confidence}%</strong>
+                              <span>{cause.check}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      ) : (
+                        <p>{inconclusiveDiagnosisMessage}</p>
+                      )}
                     </div>
                     <div className="detail-card">
                       <h3>{t('informationMissing', 'Guided Questionnaire')}</h3>
